@@ -41,7 +41,8 @@ shellingham==1.5.4
 starlette==1.10.0
 sympy==1.14.0
 tokenizers==0.22.2
-torch==2.10.0+cpu
+torch==2.11.0+cpu ; platform_machine == "aarch64"
+torch==2.10.0+cpu ; platform_machine != "aarch64"
 tqdm==4.70.1
 transformers==5.12.1
 typer==0.25.1

@@ -25,6 +25,17 @@ jobs:
       - run: python -m ruff check .
       - run: python -m pytest -q
       - run: docker build --platform linux/${{ matrix.arch }} -t forecast-engine-ci .
+      - name: Check PyTorch on the Raspberry Pi 4 instruction set
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo apt-get update -qq
+          cd "$(mktemp -d)"
+          apt-get download qemu-user-static
+          dpkg-deb -x qemu-user-static_*.deb .
+          docker run --rm --entrypoint /qemu-aarch64-static \
+            -v "$PWD/usr/bin/qemu-aarch64-static:/qemu-aarch64-static:ro" \
+            forecast-engine-ci -cpu cortex-a72 /opt/venv/bin/python -c \
+            'import torch; assert torch.tensor([1, 2]).sum().item() == 3'
       - name: Test pinned checkpoints on the native architecture
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         run: |

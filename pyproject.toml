@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-forecast-engine"
-version = "0.1.0"
-description = "Local forecasting engine for Home Assistant"
+dynamic = ["version"]
+description = "Local CPU time-series forecasting and backtesting over HTTP"
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
@@ -23,13 +23,17 @@ models = [
     "huggingface-hub==1.21.0",
     "safetensors==0.7.0",
     "numpy==2.4.4",
-    "torch==2.10.0",
+    "torch==2.11.0; platform_machine == 'aarch64'",
+    "torch==2.10.0; platform_machine != 'aarch64'",
     "timestral @ https://github.com/mistralai/timestral/archive/a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff.tar.gz#sha256=be734f502f88e95b138558d765f3ad3b3ac8d2662270f9cf8b03138359828150",
 ]
 test = ["httpx==0.28.1", "pytest==9.0.2", "ruff==0.15.6"]
 
 [tool.setuptools.packages.find]
 include = ["local_forecast_engine*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "local_forecast_engine.__version__"}
 
 [tool.ruff]
 target-version = "py312"
