@@ -19,12 +19,6 @@ LOGGER = logging.getLogger(__name__)
 
 
 def advertise(port: int, token: str, supervisor_token: str) -> None:
-    for _ in range(25):
-        try:
-            with urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2):
-                break
-        except (URLError, TimeoutError):
-            sleep(0.5)
     request = Request(
         "http://supervisor/discovery",
         data=json.dumps(
@@ -36,13 +30,16 @@ def advertise(port: int, token: str, supervisor_token: str) -> None:
         headers={"Authorization": "Bearer " + supervisor_token, "Content-Type": "application/json"},
         method="POST",
     )
-    try:
-        with urlopen(request, timeout=10):
-            LOGGER.info("Announced Local Forecast to Home Assistant")
-    except (URLError, TimeoutError):
-        LOGGER.warning(
-            "App discovery failed. Verify the app configuration and restart it to retry."
-        )
+    for delay in (1, 2, 4, 8, 15, 30, 60, 120):
+        try:
+            with urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2):
+                pass
+            with urlopen(request, timeout=10):
+                LOGGER.info("Announced Local Forecast to Home Assistant")
+            return
+        except (URLError, TimeoutError):
+            sleep(delay)
+    LOGGER.warning("Discovery unavailable. Restart the app to retry.")
 
 
 def main() -> None:

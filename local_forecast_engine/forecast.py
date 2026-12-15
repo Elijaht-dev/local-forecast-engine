@@ -13,6 +13,7 @@ from astral.sun import elevation
 
 from .contracts import BacktestRequest, Dataset, Number
 from .models import BASELINES, MODELS, ModelRunner
+from .objectives import evaluate
 
 
 def iso(timestamp: int) -> str:
@@ -62,7 +63,11 @@ def predict(dataset: Dataset, model: str, use_inputs: bool, runner: ModelRunner)
     if not any(x is not None for x in dataset.target):
         raise ValueError("No observed target intervals are available")
     stamps = [dataset.cutoff + index * dataset.step for index in range(dataset.horizon)]
-    if model == "persistence":
+    if model in ("seasonal", "ridge", "auto"):
+        from .light import lightweight
+
+        predictions = [(None, v, None) for v in lightweight(dataset, model, use_inputs)]
+    elif model == "persistence":
         value = next(value for value in reversed(dataset.target) if value is not None)
         predictions = [(None, value, None)] * dataset.horizon
     elif model in BASELINES:
@@ -162,7 +167,7 @@ def forecast_result(dataset: Dataset, model: str, points: list[dict], issued_at:
         "series_key": dataset.series_key,
         "config_key": dataset.config_key,
         "model": model,
-        "revision": MODELS[model].revision if model in MODELS else "baseline-v1",
+        "revision": MODELS[model].revision if model in MODELS else "builtin-v2",
         "cutoff": dataset.cutoff,
         "issued_at": issued_at,
         "step_minutes": dataset.step_minutes,
@@ -229,6 +234,7 @@ def backtest(
     for variant in request.variants:
         progress(f"Evaluating {variant.model}")
         predictions = {}
+        results = []
         error = None
         with Resources() as resources:
             for fold in folds:
@@ -237,6 +243,23 @@ def backtest(
                 except ValueError as exc:
                     error = str(exc)
                     continue
+                first = (fold.cutoff - dataset.start) // dataset.step
+                measured = [
+                    {"start": p["start"], "value": dataset.target[first + i]}
+                    for i, p in enumerate(points)
+                ]
+                outcome = evaluate(
+                    points,
+                    measured,
+                    fold.step,
+                    fold.rule.model_dump(),
+                    fold.unit,
+                    fold.timezone,
+                    fold.cutoff,
+                    fold.target[-1],
+                )
+                if outcome:
+                    results.append(outcome)
                 predictions.update(
                     {
                         (fold.cutoff, index): point
@@ -251,6 +274,25 @@ def backtest(
                     "use_inputs": variant.use_inputs,
                     "error": None if predictions else error or "No matching predictions",
                     "available": len(predictions),
+                    "evaluated": len(results),
+                    "loss": sum(r["loss"] for r in results) / len(results)
+                    if results and len(results) == len(folds)
+                    else None,
+                    "objectives": {
+                        k: {
+                            "error": sum(r["errors"][k] for r in results) / len(results),
+                            "contribution": sum(r["contributions"][k] for r in results)
+                            / len(results),
+                        }
+                        for k in dataset.rule.weights
+                    }
+                    if results
+                    else {},
+                    "events": {
+                        key: sum(r["event"] == key for r in results)
+                        for key in ("hit", "miss", "false_alarm", "quiet")
+                    },
+                    "runtime_ok": len(predictions) == len(truth),
                     **resources.result(),
                 },
                 predictions,

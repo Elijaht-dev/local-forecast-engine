@@ -16,11 +16,11 @@ from fastapi.responses import JSONResponse
 
 from . import __version__
 from .contracts import BacktestRequest, ForecastRequest, Slug
-from .models import BASELINES, MODELS, catalog, installed
+from .models import BASELINES, BUILTINS, MODELS, capacity, catalog, installed
 from .store import QueueFull, Store
 
 LOGGER = logging.getLogger(__name__)
-TIMEOUTS = {"forecast": 300, "backtest": 1800, "install": 1800}
+TIMEOUTS = {"trial": 180, "forecast": 300, "backtest": 1800, "install": 1800}
 
 
 def secret_file(data_dir: Path, name: str, default: str) -> str:
@@ -83,6 +83,16 @@ class Supervisor:
                     continue
                 now = int(time())
                 active = self.store.active(process.pid)
+                if (
+                    active
+                    and active[1] in ("trial", "backtest", "install")
+                    and self.store.has_publication()
+                    and self.store.defer(process.pid)
+                ):
+                    self.terminate(process)
+                    self.store.recover("Preempted", process.pid)
+                    process = None
+                    continue
                 if active and (active[0] == "cancelling" or now - active[2] > TIMEOUTS[active[1]]):
                     self.terminate(process)
                     self.store.recover("The worker timed out", process.pid)
@@ -157,7 +167,13 @@ def create_app(data_dir: Path, token: str, retention_days: int = 90, threads: in
 
     @app.get("/v1/health", dependencies=authorized)
     def health():
-        return {"api": 1, "version": __version__, "id": installation_id, **healthz()}
+        return {
+            "api": 1,
+            "capabilities": ["adaptive", "objectives"],
+            "version": __version__,
+            "id": installation_id,
+            **healthz(),
+        }
 
     @app.get("/v1/models", dependencies=authorized)
     def models():
@@ -169,16 +185,24 @@ def create_app(data_dir: Path, token: str, retention_days: int = 90, threads: in
             raise HTTPException(404, "Unknown downloadable model")
         if installed(data_dir, model):
             return {"state": "succeeded", "result": {"model": model, "installed": True}}
+        budget = capacity(data_dir, MODELS[model])
+        if not budget["compatible"] or not budget["space"]:
+            raise HTTPException(409, "Insufficient memory, disk space or model dependencies")
         return enqueue("install", {"model": model})
 
     @app.post("/v1/forecasts", dependencies=authorized, status_code=202)
     def forecast(request: ForecastRequest):
-        if request.model not in BASELINES and request.model not in MODELS:
+        if request.model not in (BASELINES | BUILTINS) and request.model not in MODELS:
             raise HTTPException(422, "Unknown model")
-        if not installed(data_dir, request.model):
+        if not installed(data_dir, request.model) and not request.publish:
             raise HTTPException(409, "Install the selected model before running it")
         if request.dataset.cutoff > int(time()):
             raise HTTPException(422, "The historical cutoff cannot be in the future")
+        if any(
+            c.received_at is not None and c.received_at > int(time()) + 30
+            for c in request.dataset.covariates
+        ):
+            raise HTTPException(422, "Input timestamp is in the future")
         dataset = store.merge_dataset(request.dataset, capture_future=request.use_inputs)
         return enqueue(
             "forecast",
@@ -189,7 +213,7 @@ def create_app(data_dir: Path, token: str, retention_days: int = 90, threads: in
     @app.post("/v1/backtests", dependencies=authorized, status_code=202)
     def evaluate(request: BacktestRequest):
         if any(
-            variant.model not in BASELINES and variant.model not in MODELS
+            variant.model not in (BASELINES | BUILTINS) and variant.model not in MODELS
             for variant in request.variants
         ):
             raise HTTPException(422, "Unknown evaluation model")
@@ -215,6 +239,18 @@ def create_app(data_dir: Path, token: str, retention_days: int = 90, threads: in
         if result is None:
             raise HTTPException(404, "Job not found")
         return result
+
+    @app.delete("/v1/projects/{project}/strategy", dependencies=authorized)
+    def invalidate(project: Slug):
+        store.invalidate(project)
+        return {"reset": True}
+
+    @app.post("/v1/projects/{project}/delivered/{job}", dependencies=authorized)
+    def delivered(project: Slug, job: Slug):
+        stamp = store.delivered(project, job)
+        if stamp is None:
+            raise HTTPException(404, "Unknown publication")
+        return {"delivered_at": stamp}
 
     @app.get("/v1/projects/{project}/forecast", dependencies=authorized)
     def latest(project: Slug):

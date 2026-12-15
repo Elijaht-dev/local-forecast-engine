@@ -30,7 +30,36 @@ class Solar(StrictModel):
     longitude: float = Field(ge=-180, le=180)
 
 
+class Rule(StrictModel):
+    weights: dict[str, Annotated[FiniteFloat, Field(gt=0)]] = Field(
+        default_factory=lambda: {"curve": 1}, min_length=1
+    )
+    tolerances: dict[str, Annotated[FiniteFloat, Field(gt=0)]] = Field(default_factory=dict)
+    window: Literal["horizon", "tomorrow"] = "horizon"
+    threshold: FiniteFloat | None = None
+    minutes: int = Field(default=60, ge=15, le=10080)
+    direction: Literal["above", "below"] = "above"
+    counter: bool = False
+
+    @model_validator(mode="after")
+    def check(self):
+        from .objectives import OBJECTIVES
+
+        if len(self.weights) > 1 and not self.weights.keys() <= self.tolerances.keys():
+            raise ValueError("Provide tolerances for multi-objective ranking")
+        if not self.weights.keys() <= set(OBJECTIVES):
+            raise ValueError("Invalid objective")
+        if {"crossing", "duration"} & self.weights.keys() and self.threshold is None:
+            raise ValueError("Select an event threshold")
+        return self
+
+
 class Dataset(StrictModel):
+    rule: Rule = Field(default_factory=Rule)
+    confirm_delivery: bool = False
+    refresh_minutes: int = Field(default=60, ge=15, le=1440)
+    missing_inputs: list[Slug] = Field(default_factory=list, max_length=16)
+
     project_id: Slug
     series_key: Slug
     config_key: Slug = "default"
@@ -53,6 +82,12 @@ class Dataset(StrictModel):
 
     @model_validator(mode="after")
     def validate_grid(self):
+        from .objectives import RATES
+
+        if "total" in self.rule.weights and not self.rule.counter and self.unit not in RATES:
+            raise ValueError("Total needs a rate or counter")
+        if self.rule.threshold is not None and self.rule.minutes % self.step_minutes:
+            raise ValueError("Duration must align to the forecast interval")
         if self.start < 0 or self.cutoff % self.step or self.horizon * self.step_minutes > 10080:
             raise ValueError(
                 "The cutoff must align with the interval and the horizon is at most 7 days"
@@ -91,5 +126,5 @@ class Variant(StrictModel):
 
 class BacktestRequest(StrictModel):
     dataset: Dataset
-    variants: list[Variant] = Field(min_length=1, max_length=10)
+    variants: list[Variant] = Field(min_length=1, max_length=16)
     folds: int = Field(default=5, ge=1, le=10)

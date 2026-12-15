@@ -4,14 +4,15 @@ import logging
 import os
 from argparse import ArgumentParser
 from pathlib import Path
-from time import sleep, time
+from time import sleep
 
 import psutil
 
+from .adaptive import run, trial
 from .contracts import BacktestRequest, ForecastRequest
-from .forecast import Resources, backtest, forecast_result, predict
-from .models import ModelRunner, download
-from .store import Store
+from .forecast import Resources, backtest
+from .models import ModelRunner, download, validated_marker
+from .store import QueueFull, Store
 
 LOGGER = logging.getLogger(__name__)
 
@@ -31,17 +32,32 @@ def main() -> None:
     os.environ["MKL_NUM_THREADS"] = str(args.threads)
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = str(args.threads)
     while parent.is_running():
         claimed = store.claim(os.getpid())
         if claimed is None:
             sleep(0.25)
             continue
         job, kind, payload = claimed
+        pending = None
         publish = False
         try:
-            if kind == "install":
+            if kind == "trial":
+                result = trial(payload, runner, store)
+            elif kind == "install":
                 store.progress(job, "Downloading pinned model files")
                 download(args.data_dir, payload["model"])
+                sample = runner.predict(
+                    payload["model"],
+                    [float(i % 24) for i in range(96)],
+                    {},
+                    {},
+                    4,
+                    verify_install=True,
+                )
+                if len(sample) != 4 or not all(a <= b <= c for a, b, c in sample):
+                    raise ValueError("Invalid checkpoint output")
+                validated_marker(args.data_dir, payload["model"]).touch()
                 result = {"model": payload["model"], "installed": True}
             elif kind == "backtest":
                 request = BacktestRequest.model_validate(payload)
@@ -53,8 +69,7 @@ def main() -> None:
                 request = ForecastRequest.model_validate(payload)
                 store.progress(job, f"Running {request.model}")
                 with Resources() as resources:
-                    points = predict(request.dataset, request.model, request.use_inputs, runner)
-                    result = forecast_result(request.dataset, request.model, points, int(time()))
+                    result, pending = run(request, store, runner)
                 result["use_inputs"] = request.use_inputs
                 result["inputs"] = [
                     {
@@ -64,12 +79,30 @@ def main() -> None:
                         "future_count": sum(value is not None for value in (item.future or [])),
                     }
                     for item in request.dataset.covariates
-                    if request.use_inputs
+                    if item.key in result["used_keys"]
+                ]
+                observed = result.get("adaptation", {}).get("candidate", {}).get("keys", [])
+                result["sources"] = [
+                    "missing"
+                    if item.key in request.dataset.missing_inputs
+                    else "used"
+                    if item.key in result["used_keys"]
+                    else "testing"
+                    if item.key in observed
+                    else "available"
+                    for item in request.dataset.covariates
                 ]
                 result.update(resources.result())
                 publish = request.publish
             if not parent.is_running() or not store.succeed(job, result, publish=publish):
                 break
+            if pending:
+                try:
+                    if request.dataset.confirm_delivery:
+                        pending["publication"] = job
+                    store.enqueue("trial", pending, request.dataset.project_id)
+                except QueueFull:
+                    LOGGER.info("Skipping background trial while busy")
         except ValueError as error:
             if not store.fail(job, str(error)):
                 break

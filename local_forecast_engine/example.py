@@ -40,7 +40,9 @@ def main() -> None:
     deadline = monotonic() + 60
     while job["state"] in {"queued", "running", "cancelling"}:
         if monotonic() >= deadline:
-            raise SystemExit(f"Job {job['id']} is still {job['state']}. Check /v1/jobs/{job['id']}.")
+            raise SystemExit(
+                f"Job {job['id']} is still {job['state']}. Check /v1/jobs/{job['id']}."
+            )
         sleep(0.25)
         job = request(f"/jobs/{job['id']}")
     if job["state"] != "succeeded":

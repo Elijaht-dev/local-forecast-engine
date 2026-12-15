@@ -7,6 +7,10 @@ on:
         required: true
         type: string
 
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
   packages: write
@@ -49,6 +53,10 @@ jobs:
           set -euo pipefail
           version="${RELEASE_TAG#v}"
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if docker buildx imagetools inspect "$image:$version" >/dev/null 2>&1; then
+            echo "Version $version already exists. Use a new release tag."
+            exit 1
+          fi
           docker build --platform "linux/$ARCH" -t "$image:$version" \
             --label "org.opencontainers.image.version=$version" \
             --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" .
@@ -75,3 +83,13 @@ jobs:
           version="${RELEASE_TAG#v}"
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker buildx imagetools create -t "$image:$version" "$image:$version-amd64" "$image:$version-arm64"
+
+      - name: Verify anonymous pulls before publishing the app repository
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          for arch in amd64 arm64; do
+            docker pull --platform "linux/$arch" "ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG#v}"
+          done

@@ -35,6 +35,9 @@ CREATE TABLE inputs (
     PRIMARY KEY (project, key, step, received, first)
 ) WITHOUT ROWID;
 CREATE INDEX input_retention ON inputs(received);
+CREATE TABLE strategy (project TEXT PRIMARY KEY, config TEXT, state TEXT);
+CREATE TABLE trials (project TEXT, config TEXT, origin INTEGER, result TEXT, PRIMARY KEY(project,config,origin));
+CREATE TABLE generation (project TEXT PRIMARY KEY, job TEXT);
 PRAGMA user_version=1;
 """
 
@@ -46,7 +49,7 @@ class QueueFull(Exception):
 class Store:
     def __init__(self, data_dir: Path, retention_days: int = 90) -> None:
         data_dir.mkdir(parents=True, exist_ok=True)
-        self.path = data_dir / "forecast.sqlite3"
+        self.path = data_dir / "adaptive.sqlite3"
         self.retention_days = retention_days
 
     @contextmanager
@@ -71,6 +74,7 @@ class Store:
     def purge(self, now: int) -> None:
         oldest = now - self.retention_days * 86400
         with self.connect() as db:
+            db.execute("DELETE FROM trials WHERE origin < ?", (oldest,))
             db.execute("DELETE FROM forecasts WHERE issued < ?", (oldest,))
             db.execute("DELETE FROM inputs WHERE received < ?", (oldest,))
             db.execute("DELETE FROM samples WHERE start < ?", (oldest,))
@@ -153,18 +157,56 @@ class Store:
         now = int(time())
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if (
-                db.execute(
-                    "SELECT count(*) FROM jobs WHERE state IN ('queued','running','cancelling')"
-                ).fetchone()[0]
-                >= 24
-            ):
+            if db.execute(
+                "SELECT count(*) FROM jobs WHERE state IN ('queued','running','cancelling')"
+            ).fetchone()[0] >= (24 if kind == "forecast" and request.get("publish") else 20):
                 raise QueueFull
             db.execute(
                 "INSERT INTO jobs(id,project,kind,state,created,updated,request) VALUES (?,?,?,'queued',?,?,?)",
                 (job, project, kind, now, now, json.dumps(request, allow_nan=False)),
             )
+            if kind == "forecast" and request.get("publish"):
+                db.execute("INSERT OR REPLACE INTO generation VALUES (?,?)", (project, job))
+                db.execute(
+                    "UPDATE jobs SET state='cancelled', request=NULL WHERE project=? AND kind='trial' AND state='queued' AND json_extract(request,'$.dataset.config_key')<>?",
+                    (project, request["dataset"]["config_key"]),
+                )
         return self.job(job)
+
+    def invalidate(self, project):
+        """Fence outstanding jobs and remove historical trials on project changes."""
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO generation VALUES (?,?)", (project, "invalidated"))
+            db.execute("DELETE FROM strategy WHERE project=?", (project,))
+            db.execute("DELETE FROM trials WHERE project=?", (project,))
+            db.execute(
+                "UPDATE jobs SET request=NULL,state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END WHERE project=? AND state IN ('queued','running')",
+                (project,),
+            )
+
+    def has_publication(self):
+        with self.connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM jobs WHERE state='queued' AND kind='forecast' AND json_extract(request,'$.publish')=1 LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+
+    def strategy(self, d):
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT state FROM strategy WHERE project=? AND config=?",
+                (d.project_id, d.config_key),
+            ).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def record_trial(self, d, result):
+        with self.connect() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO trials VALUES (?,?,?,?)",
+                (d.project_id, d.config_key, d.cutoff, json.dumps(result, allow_nan=False)),
+            )
 
     def job(self, job_id: str) -> dict | None:
         with self.connect() as db:
@@ -182,7 +224,7 @@ class Store:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT id,kind,request FROM jobs WHERE state='queued' ORDER BY created,rowid LIMIT 1"
+                "SELECT id,kind,request FROM jobs WHERE state='queued' ORDER BY CASE WHEN kind='forecast' AND json_extract(request,'$.publish')=1 THEN 0 WHEN kind='forecast' THEN 1 WHEN kind='trial' THEN 3 ELSE 2 END, created,rowid LIMIT 1"
             ).fetchone()
             if row is None:
                 return None
@@ -205,14 +247,41 @@ class Store:
             db.execute("UPDATE jobs SET message=? WHERE id=? AND state='running'", (message, job))
 
     def succeed(self, job: str, result: dict, *, publish: bool = False) -> bool:
-        body = json.dumps(result, allow_nan=False)
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if publish and result.get("project_id"):
+                generation = db.execute(
+                    "SELECT job FROM generation WHERE project=?", (result["project_id"],)
+                ).fetchone()
+                if generation and generation[0] != job:
+                    db.execute(
+                        "UPDATE jobs SET state='cancelled',request=NULL,worker=NULL WHERE id=?",
+                        (job,),
+                    )
+                    return False
+            if publish:
+                result["available_at"] = int(time())
+                result["queue_to_result_seconds"] = (
+                    result["available_at"]
+                    - db.execute("SELECT created FROM jobs WHERE id=?", (job,)).fetchone()[0]
+                )
+            state = result.pop("_strategy", None)
+            body = json.dumps(result, allow_nan=False)
             updated = db.execute(
                 "UPDATE jobs SET state='succeeded',updated=?,result=?,request=NULL,worker=NULL,message=NULL "
                 "WHERE id=? AND state='running'",
                 (int(time()), body, job),
             )
             if updated.rowcount and publish:
+                if state:
+                    db.execute(
+                        "INSERT OR REPLACE INTO strategy VALUES (?,?,?)",
+                        (
+                            result["project_id"],
+                            result["config_key"],
+                            json.dumps(state, allow_nan=False),
+                        ),
+                    )
                 db.execute(
                     "INSERT INTO forecasts VALUES (?,?,?,?,?)",
                     (job, result["project_id"], result["series_key"], result["issued_at"], body),
@@ -237,6 +306,13 @@ class Store:
             )
         return self.job(job)
 
+    def defer(self, pid):
+        with self.connect() as db:
+            return db.execute(
+                "UPDATE jobs SET state='queued',worker=NULL,message='Yielding to publication' WHERE worker=? AND state='running' AND kind IN ('trial','install','backtest')",
+                (pid,),
+            ).rowcount
+
     def recover(self, error: str, pid: int | None = None) -> None:
         with self.connect() as db:
             db.execute(
@@ -246,6 +322,21 @@ class Store:
                 "AND (? IS NULL OR worker=?)",
                 (int(time()), error, pid, pid),
             )
+
+    def delivered(self, project, job):
+        """Timestamp first acknowledgment using the engine clock, also after a restart."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """UPDATE forecasts SET result=json_set(result,'$.delivered_at',?)
+                  WHERE project=? AND id=? AND json_extract(result,'$.delivered_at') IS NULL""",
+                (int(time()), project, job),
+            )
+            row = db.execute(
+                "SELECT json_extract(result,'$.delivered_at') FROM forecasts WHERE project=? AND id=?",
+                (project, job),
+            ).fetchone()
+        return row[0] if row else None
 
     def latest(self, project: str) -> dict | None:
         with self.connect() as db:
@@ -265,39 +356,85 @@ class Store:
         return json.loads(row["result"]) if row else None
 
     def score(self, project: str) -> dict:
-        """Score the latest 50 issued runs against matching, subsequently observed intervals."""
-        pairs = []
+        """Score distinct target intervals by exact lead step and effective configuration."""
+        latest = self.latest(project)
+        if not latest:
+            return {"runs": 0, **metrics([])}
+        step = latest["step_minutes"] * 60
         with self.connect() as db:
-            rows = db.execute(
-                "SELECT result FROM forecasts WHERE project=? ORDER BY issued DESC,rowid DESC LIMIT 50",
+            actual = dict(
+                db.execute(
+                    "SELECT start,value FROM samples WHERE project=? AND series=? AND step=?",
+                    (project, latest["series_key"], step),
+                ).fetchall()
+            )
+            # Runs are newest first. For each lead, suppress repeated publications
+            # within the same grid interval without retaining all predicted points.
+            by_lead = {}
+            runs = late = missing = undelivered = 0
+            totals = [0, 0.0, 0.0, 0, 0]
+            for row in db.execute(
+                "SELECT result FROM forecasts WHERE project=? ORDER BY issued DESC,rowid DESC",
                 (project,),
-            ).fetchall()
-            runs = [json.loads(row["result"]) for row in rows]
-            if not runs:
-                return {"runs": 0, **metrics([])}
-            latest = runs[0]
-            for run in runs:
-                if (
-                    run["series_key"] != latest["series_key"]
-                    or run["step_minutes"] != latest["step_minutes"]
+            ):
+                run = json.loads(row[0])
+                if any(
+                    run.get(key) != latest.get(key)
+                    for key in (
+                        "config_key",
+                        "series_key",
+                        "model",
+                        "revision",
+                        "step_minutes",
+                        "used_keys",
+                        "nominal",
+                    )
                 ):
                     continue
-                step = run["step_minutes"] * 60
-                actual = dict(
-                    db.execute(
-                        "SELECT start,value FROM samples WHERE project=? AND series=? AND step=? AND start>=? AND start<?",
-                        (
-                            project,
-                            run["series_key"],
-                            step,
-                            run["issued_at"],
-                            run["cutoff"] + step * len(run["points"]),
-                        ),
-                    ).fetchall()
-                )
-                pairs.extend(
-                    (actual[p["start"]], p)
-                    for p in run["points"]
-                    if p["value"] is not None and p["start"] in actual
-                )
-        return {"runs": len(runs), "unit": latest["unit"], **metrics(pairs)}
+                runs += 1
+                if run.get("confirm_delivery") and not run.get("delivered_at"):
+                    undelivered += 1
+                    continue
+                for point in run["points"]:
+                    start = point["start"]
+                    if start < run.get("delivered_at", run.get("available_at", run["issued_at"])):
+                        late += 1
+                        continue
+                    if start not in actual:
+                        continue
+                    lead = (start - run["cutoff"]) // 60
+                    bucket = by_lead.setdefault(lead, [0, 0.0, 0.0, 0, 0, None])
+                    if bucket[-1] is not None and start >= bucket[-1]:
+                        continue
+                    bucket[-1] = start
+                    if point["value"] is None:
+                        missing += 1
+                        continue
+                    value = actual[start]
+                    interval = point["p10"] is not None and point["p90"] is not None
+                    for acc in (totals, bucket):
+                        acc[0] += 1
+                        acc[1] += abs(value - point["value"])
+                        acc[2] += abs(value)
+                        acc[3] += int(interval)
+                        acc[4] += int(interval and point["p10"] <= value <= point["p90"])
+
+        def stats(acc):
+            n, err, amount, intervals, hits = acc[:5]
+            return dict(
+                count=n,
+                mae=err / n if n else None,
+                wape=err / amount if amount else None,
+                interval_count=intervals,
+                coverage=hits / intervals if intervals else None,
+            )
+
+        return dict(
+            runs=runs,
+            unit=latest["unit"],
+            excluded_started=late,
+            undelivered=undelivered,
+            missing=missing,
+            leads=[dict(minutes=k, **stats(v)) for k, v in sorted(by_lead.items()) if v[0]],
+            **stats(totals),
+        )

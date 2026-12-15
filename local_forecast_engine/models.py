@@ -5,6 +5,8 @@ from pathlib import Path
 
 from .contracts import Number
 
+BUILTINS = {"seasonal": "Seasonal median", "ridge": "Local regression", "auto": "Adaptive"}
+
 BASELINES = {
     "persistence": "Persistence",
     "previous-day": "Previous day",
@@ -86,22 +88,60 @@ def checkpoint_path(data_dir: Path, model: str) -> Path:
     )
 
 
-def installed(data_dir: Path, model: str) -> bool:
-    if model in BASELINES:
+def validated_marker(data_dir: Path, model: str) -> Path:
+    return cache_dir(data_dir) / (model + "-" + MODELS[model].revision + ".validated")
+
+
+def installed(data_dir: Path, model: str, *, verified=True) -> bool:
+    if model in BASELINES or model in BUILTINS:
         return True
     path = checkpoint_path(data_dir, model)
+    if verified and not validated_marker(data_dir, model).is_file():
+        return False
     return all((path / filename).is_file() for filename in ("config.json", "model.safetensors"))
+
+
+def capacity(data_dir, spec):
+    import shutil
+    from importlib.util import find_spec
+
+    import psutil
+
+    available = psutil.virtual_memory().available
+    group = Path("/sys/fs/cgroup")
+    try:
+        cap = int((group / "memory.max").read_text())
+        available = min(available, cap - int((group / "memory.current").read_text()))
+    except (OSError, ValueError):
+        pass
+    estimate = 320 + 2 * spec.bytes_mb
+    dependencies = all(
+        find_spec(dep)
+        for dep in (
+            "torch",
+            "huggingface_hub",
+            "chronos" if spec.label == "Chronos-2" else "timestral",
+        )
+    )
+    memory_ok = available > (estimate + 128) * 1024**2
+    disk_ok = shutil.disk_usage(data_dir).free > (spec.bytes_mb + 128) * 1024**2
+    return {
+        "estimated_mib": estimate,
+        "compatible": bool(dependencies and memory_ok),
+        "space": disk_ok,
+    }
 
 
 def catalog(data_dir: Path) -> list[dict]:
     return [
         {"id": name, "label": label, "installed": True, "baseline": True}
-        for name, label in BASELINES.items()
+        for name, label in (BASELINES | BUILTINS).items()
     ] + [
         {
             "id": name,
             "label": spec.label,
             "installed": installed(data_dir, name),
+            **capacity(data_dir, spec),
             "repo": spec.repo,
             "revision": spec.revision,
             "download_mb": spec.bytes_mb,
@@ -126,7 +166,7 @@ def download(data_dir: Path, model: str) -> None:
         allow_patterns=["config.json", "model.safetensors", "LICENSE", "LICENSE.*", "README.md"],
         max_workers=2,
     )
-    if not installed(data_dir, model):
+    if not installed(data_dir, model, verified=False):
         raise RuntimeError("Checkpoint download did not contain the expected files")
 
 
@@ -142,7 +182,7 @@ class ModelRunner:
     def load(self, model: str):
         if self.name == model:
             return self.pipeline
-        if not installed(self.data_dir, model):
+        if not installed(self.data_dir, model, verified=False):
             raise ValueError(f"Install {MODELS[model].label} before running it")
         import gc
 
@@ -179,9 +219,13 @@ class ModelRunner:
         past: dict[str, list[Number]],
         known: dict[str, list[Number]],
         horizon: int,
+        *,
+        verify_install=False,
     ) -> list[tuple[float, float, float]]:
         import numpy as np
 
+        if not verify_install and not installed(self.data_dir, model):
+            raise ValueError("Install and verify this model first")
         spec = MODELS[model]
         if horizon > spec.max_horizon:
             raise ValueError(f"{spec.label} supports at most {spec.max_horizon} steps")

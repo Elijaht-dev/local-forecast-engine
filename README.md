@@ -1,21 +1,25 @@
 # Local Forecast Engine
 
-Run forecasts and backtests locally with Timestral, Chronos-2 or seasonal baselines. Send your time series to the standalone HTTP API, or use Forecast Lab in Home Assistant to select recorded entities. A SQLite queue stores jobs while a CPU worker runs inference.
+## Adaptive beta 0.2.0-beta.1
+
+The engine runs locally on CPU. One worker serves scheduled publications before previews and background jobs. Statistical references, a robust seasonal median and regularized regression work offline. Optional neural checkpoints require explicit approval and a successful local inference check. The HTTP API, queue, model cache and forecast archive remain independent of Home Assistant.
+
+**Breaking changes.** The adaptive database lives in `/data/adaptive.sqlite3`. Preserve the previous database, installation identity, token and model cache. Back up the entire installation and restore the matching pair of components to roll back. Paused projects without additional inputs can be opened in expert mode. Recreate other legacy projects. Review Energy, the old card resource and automations.
 
 ## Home Assistant app
 
-In **Settings → Apps → App store → Repositories**, add `https://github.com/Elijaht-dev/local-forecast-engine#ha-beta`, including the branch suffix. Install **Local Forecast Engine** and start it. Supervisor builds the app on the first install. Install the [Local Forecast integration](https://github.com/Elijaht-dev/local-forecast#install-the-public-beta), accept the discovered engine in **Settings → Devices & services**, and open **Forecast Lab**. The API port is internal to the Supervisor network by default.
+[Add the app repository](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FElijaht-dev%2Flocal-forecast-engine). Check the version and start **Local Forecast Engine**. Install [Local Forecast](https://github.com/Elijaht-dev/local-forecast) and confirm discovery under **Settings → Devices & services**. The app announces itself after its API is ready and retries temporary failures. Restart the app to retry. Port 8099 stays on the Supervisor network by default. Forecast Lab and the card ship with the integration.
 
-For a manual app install, extract the released source bundle into the local apps share (`/local_apps` in Terminal & SSH on current HA OS), then reload the app store. On Raspberry Pi 4, use the built-in baselines with engine v0.1.0. [Source bundle and compatibility notes](https://github.com/Elijaht-dev/local-forecast-engine/releases/tag/v0.1.0)
-
-To plot a forecast on a Home Assistant dashboard, publish a project in **Forecast Lab** and select its forecast sensor in the optional **Local Forecast Card**. The card reads data through the integration. [Dashboard card and installation](https://github.com/Elijaht-dev/local-forecast-card#install-the-public-beta)
+The source bundle made by `scripts/package_app.py` is for development and builds locally. The repository app uses a prebuilt image. Before updating the app repository, run native CI on both architectures, publish a **new** version tag through the release workflow and verify anonymous pulls. See the [HA repository guide](https://contributors.home-assistant.io/apps/guides/repository/) and [discovery guide](https://contributors.home-assistant.io/apps/guides/services-discovery/).
 
 ## Standalone Docker
 
 ```sh
-docker compose up --build -d
+docker compose up -d --wait
 docker compose exec local-forecast cat /data/api-token
 ```
+
+For development, build with `docker build -t local-forecast-engine:local .` and set `LF_IMAGE=local-forecast-engine:local` in the Compose environment. You can also use a local tag loaded with `docker load`. Use `http://127.0.0.1:8099` from the host or HA in host network mode. Use `http://local-forecast:8099` from a shared Docker network.
 
 The second command displays the generated API token. Send it in the `Authorization: Bearer <token>` header when calling `/v1` endpoints, or enter it in the Home Assistant pairing form. The sample Compose file binds the API to loopback. If HA is in Docker on the same machine, put both services on a shared Docker network and use the engine service's internal URL. For a separate machine, expose the port on a private interface or use an HTTPS reverse proxy and enter that URL when pairing.
 
@@ -43,7 +47,9 @@ Install checkpoints explicitly in Forecast Lab. Inference reads pinned safetenso
 
 Start with 5M on small ARM64 hosts. Weight size differs from runtime memory. Use the comparison table to see sampled worker RSS on your device. The worker RSS includes loaded libraries and allocator memory.
 
-### Measured CPU inference
+### Earlier CPU measurements
+
+The following benchmarks predate the adaptive preview. Repeat them on the target host before release.
 
 One run per checkpoint from a cold worker, with weights already on disk, two inference threads, 672 hourly history intervals, and 48 forecast intervals. Runtime includes model loading. RSS measures the worker process and excludes HA, Supervisor, and the engine API process.
 
@@ -79,6 +85,12 @@ All `/v1` requests use a Bearer token. `/healthz` reports process readiness for 
 | Queue forecast or backtest | `POST /v1/forecasts`, `POST /v1/backtests` |
 | Inspect or cancel a job | `GET /v1/jobs/{id}`, `DELETE /v1/jobs/{id}` |
 | Read latest published result and scores | `GET /v1/projects/{id}/forecast`, `GET /v1/projects/{id}/accuracy`, `GET /v1/projects/{id}/backtest` |
+| Acknowledge HA delivery | `POST /v1/projects/{id}/delivered/{job}` |
+| Revoke pending calculations and clear trial state | `DELETE /v1/projects/{id}/strategy` |
+
+For automatic runs, use `model=auto`, `publish=true` and a unique configuration key. Clients enabling `confirm_delivery` must acknowledge each publication after delivery to make it eligible for scoring. Never reuse a key after changing authorized inputs or units. Choose retention longer than the forecast horizon and trial window. The default is 90 days.
+
+A trial can promote after at least five distinct decision days, three distinct actual crossings for a crossing objective, no failed or late paired results, and a mean gain above both 0.01 and two estimated standard errors across days. These initial heuristics require calibration on real sensors. Scores for simulations use the available archived external inputs and are distinct from live trials. Optional background tasks may restart when preempted by a publication.
 
 UTC interval starts are Unix seconds. The target and each historical input end just before the cutoff, while the first prediction starts at the cutoff. Null is a missing observation. Forecast results expose point values and model P10/P90 when available. Native solar output contains complete hourly intervals in Wh. `local_forecast_engine/contracts.py` is the request schema.
 
@@ -90,6 +102,8 @@ python -m pytest -q
 python -m ruff check .
 docker build -t local-forecast-engine:local .
 ```
+
+Use `python -m scripts.validate_scenarios` for deterministic, synthetic historical comparisons. The [CI workflow](.github/workflows/ci.yaml) runs `scripts/smoke_app.py` with a simulated Supervisor on a Docker network without Internet access.
 
 Run `tests/smoke_container.py` with `LF_TOKEN` against a test engine on loopback port 18099. It installs the pinned checkpoints and verifies actual inference for both model families and the backtest path. CI has native Linux AMD64 and ARM64 jobs. The ARM64 job also imports PyTorch and runs a tensor operation under QEMU’s Cortex-A72 CPU model.
 

@@ -29,6 +29,7 @@ def test_authenticated_job_persists_and_survives_restart(tmp_path):
                 "project_id": "test",
                 "series_key": "power",
                 "config_key": "version1",
+                "confirm_delivery": True,
                 "unit": "W",
                 "step_minutes": 60,
                 "cutoff": int(time()) // 3600 * 3600,
@@ -45,6 +46,10 @@ def test_authenticated_job_persists_and_survives_restart(tmp_path):
         archived = restarted.get("/v1/projects/test/forecast").json()
         assert archived["id"] == job["id"]
         assert archived["config_key"] == "version1"
+        assert restarted.get("/v1/projects/test/accuracy").json()["undelivered"] == 1
+        path = "/v1/projects/test/delivered/" + job["id"]
+        assert restarted.post(path).json() == restarted.post(path).json()
+        assert restarted.get("/v1/projects/test/accuracy").json()["undelivered"] == 0
         assert restarted.get("/v1/projects/test/accuracy").json()["count"] == 0
 
 

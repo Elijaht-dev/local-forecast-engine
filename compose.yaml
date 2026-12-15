@@ -1,6 +1,6 @@
 services:
   local-forecast:
-    image: ghcr.io/elijaht-dev/local-forecast-engine:0.1.0
+    image: "${LF_IMAGE:-ghcr.io/elijaht-dev/local-forecast-engine:0.2.0-beta.1}"
     init: true
     restart: unless-stopped
     ports:

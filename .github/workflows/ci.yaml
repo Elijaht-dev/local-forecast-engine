@@ -25,6 +25,22 @@ jobs:
       - run: python -m ruff check .
       - run: python -m pytest -q
       - run: docker build --platform linux/${{ matrix.arch }} -t forecast-engine-ci .
+      - name: Compare the five synthetic scenarios
+        run: python -m scripts.validate_scenarios > scenarios.json
+      - name: Check offline startup, discovery retry and lightweight forecast
+        run: |
+          set -euo pipefail
+          docker network create --internal lf-offline
+          trap 'docker rm -fv lf-discovery lf-app || true; docker network rm lf-offline; docker volume rm lf-offline-data' EXIT
+          docker run --rm --network none -v lf-offline-data:/data --entrypoint python forecast-engine-ci \
+            -c "from pathlib import Path; Path('/data/options.json').write_text('{}')"
+          docker run -d --name lf-discovery --network lf-offline --network-alias supervisor \
+            -v "$PWD/scripts:/scripts:ro" --entrypoint python forecast-engine-ci /scripts/smoke_app.py
+          docker run -d --name lf-app --network lf-offline --hostname lf-app \
+            -v lf-offline-data:/data -e SUPERVISOR_TOKEN=isolated-qa forecast-engine-ci
+          result="$(docker wait lf-discovery)"
+          docker logs lf-discovery
+          test "$result" = 0
       - name: Check PyTorch on the Raspberry Pi 4 instruction set
         if: matrix.arch == 'arm64'
         run: |
