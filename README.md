@@ -1,9 +1,9 @@
 # Local Forecast Engine for Home Assistant OS
 
-Add `https://github.com/Elijaht-dev/local-forecast-engine#ha-beta` under **Settings → Apps → App store → Repositories**. Install **Local Forecast Engine** and start it. The Supervisor builds the app locally from the sources in this branch. The first build downloads the Python dependencies and can take several minutes.
+This branch serves existing users of the `#ha-beta` repository. Keep the current repository to receive the prebuilt AMD64 or ARM64 image.
 
-Install the [Local Forecast integration](https://github.com/Elijaht-dev/local-forecast/releases), restart Home Assistant and accept the discovered engine in **Settings → Devices & services**. Open **Forecast Lab** in the sidebar as an administrator.
+**Breaking update.** Back up Home Assistant and the engine together. Review your projects and automations. Remove the old standalone card resource.
 
-To display a forecast on a dashboard, publish a saved project in **Forecast Lab**. Install the optional **Local Forecast Card** from its custom Marketplace repository and choose the project's forecast sensor. [Dashboard card and installation](https://github.com/Elijaht-dev/local-forecast-card#install-the-public-beta)
+Install [Local Forecast 0.2.0-beta.1](https://github.com/Elijaht-dev/local-forecast/releases/tag/v0.2.0-beta.1), restart Home Assistant and confirm discovery under **Settings > Devices & services**. Forecast Lab and the card ship with the integration.
 
-This branch packages the [v0.1.0 engine source bundle](https://github.com/Elijaht-dev/local-forecast-engine/releases/tag/v0.1.0) for the app store. On Raspberry Pi 4, use a built-in baseline with this version. See the engine release notes for the PyTorch compatibility limitation.
+[Engine release notes](https://github.com/Elijaht-dev/local-forecast-engine/releases/tag/v0.2.0-beta.1)
